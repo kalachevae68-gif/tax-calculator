@@ -72,6 +72,8 @@ COMPONENTS = ["Налог", "Патент", "НДС", "Взносы ИП за с
 OPTIONAL = ("Патент", "Потери без НДС", "Доплата зарплаты")  # графы, которые прячутся, если везде ноль
 # справочно, в нагрузку не входят: зарплата и во сколько она обходится вместе со взносами на каждой системе
 SALARY_COLS = ["Зарплата", "Зарплата со взносами"]
+# при вводе данных за месяц: годовые суммы ÷ 12
+MONTH_COLS = ["Нагрузка в месяц", "Чистая прибыль в месяц"]
 
 
 def rub(x: float) -> str:
@@ -845,6 +847,8 @@ XLSX_COLUMNS = [
     ("Собственнику", "Чистая прибыль собственнику ООО (после НДФЛ с дивидендов), ₽"),
     ("Зарплата", "Зарплата сотрудников, ₽"),
     ("Зарплата со взносами", "Зарплата вместе со взносами, ₽"),
+    ("Нагрузка в месяц", "Налоговая нагрузка в среднем за месяц, ₽"),
+    ("Чистая прибыль в месяц", "Чистая прибыль в среднем за месяц, ₽"),
     ("Статус", "Доступен ли"),
 ]
 
@@ -920,6 +924,7 @@ def build_xlsx(p, rows, best, years=None) -> bytes:
     ws.append([])
     rate_d, mark_d, rate_dr, mark_dr = p["usn_rates"]["ИП"]
     data = [
+        ("Данные вводились", "за месяц, в расчёт × 12" if p.get("period") == "за месяц" else "за год", None),
         ("Выручка за год (с НДС)", p["income"], money),
         ("Расходы за год", p["expenses"], money),
         ("Входящий НДС к вычету (уже входит в расходы)", p["input_vat"], money),
@@ -979,7 +984,8 @@ def build_xlsx(p, rows, best, years=None) -> bytes:
     ws = wb.create_sheet("Сравнение")
     ordered = sorted(rows, key=lambda r: (not r["Доступен"], r["Итого"]))
     cols = [(k, h) for k, h in XLSX_COLUMNS
-            if k not in OPTIONAL + tuple(SALARY_COLS) or any(r[k] for r in rows)]
+            if (k not in MONTH_COLS or k in rows[0])
+            and (k not in OPTIONAL + tuple(SALARY_COLS) or any(r[k] for r in rows))]
     ws.append([h for _, h in cols])
     for c in range(1, len(cols) + 1):
         cell = ws.cell(1, c)
@@ -1171,12 +1177,13 @@ DEFAULTS = {
     "clients_vat": False, "vat_discount": 15, "rate_kind": "Обычная: 6% и 15%",
     "lg_d": None, "lg_dr": None, "lg_ooo": True, "msp": False,
     "psn_on": False, "psn_pvd": "1 000 000", "psn_share": 100, "psn_staff": 0, "prev_income": "12 000 000",
-    "growth": 0, "year": 2026,
+    "growth": 0, "year": 2026, "period": "за год",
     "food_on": False, "food_share": 90, "food_new": False, "food_prev_total": "12 000 000",
     "food_prev_food": "11 000 000", "food_pay": "1 200 000", "food_staff": 2.0, "food_months": 12,
     "food_region": "0", "food_soft": False, "food_raise": False,
 }
 RATE_KINDS = ["Обычная: 6% и 15%", "Льготная ставка региона"]
+PERIODS = ["за год", "за месяц"]
 
 
 def encode(value) -> str:
@@ -1202,6 +1209,8 @@ def decode(key: str, raw):
             return int(float(raw.replace(",", ".")))
         if key == "rate_kind":
             return raw if raw in RATE_KINDS else default
+        if key == "period":
+            return raw if raw in PERIODS else default
         value = parse_money(raw)
         return default if value is None else rub(value)[:-2]
     except ValueError:
@@ -1257,13 +1266,19 @@ with st.sidebar:
                          "до 15 млн ₽, лимит патента 15 млн ₽. Тарифы взносов за сотрудников, МРОТ, предельная база "
                          "и лимиты УСН на 2027 год взяты как в 2026-м — их ещё не утвердили.")
     set_year(year)
-    income = money_input("Выручка за год (с НДС), ₽", "income",
-                         help="Всё, что платят клиенты за год, включая НДС, если он есть.")
-    expenses = money_input("Расходы за год, ₽", "expenses",
+    period = st.radio("Ввожу данные", PERIODS, key="period", horizontal=True,
+                      help="«За месяц»: выручку, расходы и зарплату вводите за один месяц — калькулятор умножит "
+                           "их на 12 и посчитает по годовым правилам (взносы ИП, лимиты, пороги НДС и НДФЛ — "
+                           "годовые), а покажет и за год, и в среднем за месяц.")
+    k_period = 12 if period == "за месяц" else 1
+    lbl = period
+    income = money_input(f"Выручка {lbl} (с НДС), ₽", "income",
+                         help=f"Всё, что платят клиенты {lbl}, включая НДС, если он есть.")
+    expenses = money_input(f"Расходы {lbl}, ₽", "expenses",
                            help="Без зарплаты и взносов — их укажите ниже.")
     input_vat = money_input("в т.ч. входящий НДС к вычету, ₽", "input_vat",
                             help="НДС из счетов поставщиков, которые работают с НДС 22%. Эта сумма уже входит "
-                                 "в «Расходы за год». Её принимают к вычету на ОСНО и на УСН со ставкой НДС 22%. "
+                                 "в «Расходы». Её принимают к вычету на ОСНО и на УСН со ставкой НДС 22%. "
                                  "На УСН с НДС 5% или 7% вычета нет. Если поставщики без НДС — оставьте 0.")
     max_input_vat = expenses * VAT / (1 + VAT)
     if input_vat > max_input_vat:
@@ -1273,10 +1288,15 @@ with st.sidebar:
         st.caption(f"Это {input_vat / max_input_vat * 100:.0f}% от максимально возможного НДС в ваших расходах "
                    f"({rub(max_input_vat)}).")
     staff = st.number_input("Количество сотрудников", min_value=0, step=1, key="staff")
-    payroll = money_input("Зарплата сотрудников за год (начислено), ₽", "payroll",
+    payroll = money_input(f"Зарплата сотрудников {lbl} (начислено), ₽", "payroll",
                           help="Начисленная зарплата до вычета НДФЛ, без взносов. Взносы с неё калькулятор "
                                "считает сам — отдельно по каждой системе налогообложения.")
     zp_box = st.empty()   # строка «Страховые взносы с зарплаты» — заполняется после выбора тарифа взносов
+    if k_period == 12:
+        # дальше всё считается за год: годовые правила (взносы ИП, лимиты, пороги) к месячным суммам не применить
+        income, expenses, input_vat, payroll = income * 12, expenses * 12, input_vat * 12, payroll * 12
+        st.caption(f"В расчёт за год пошло (× 12): выручка {rub(income)}, расходы {rub(expenses)}, "
+                   f"входящий НДС {rub(input_vat)}, зарплата {rub(payroll)}.")
     clients_vat = st.checkbox("Клиентам важен входящий НДС", key="clients_vat",
                               help="Клиенты — компании на ОСНО, которым нужен вычет НДС.")
     vat_discount = 0
@@ -1311,10 +1331,10 @@ with st.sidebar:
         zp_sc, _ = staff_contrib(payroll, staff, msp)
         zp_pct = f"{zp_sc / payroll * 100:.1f}%".replace(".", ",")
         zp_box.markdown(
-            f"**Страховые взносы с этой зарплаты, ₽**  \n"
-            f"УСН, ОСНО, патент: **{rub(zp_sc)}** ({zp_pct}{', тариф МСП' if msp else ''}) — "
-            f"зарплата обходится в {rub(payroll + zp_sc)}  \n"
-            f"АУСН: **0 ₽** — зарплата обходится в {rub(payroll)}, взносы за сотрудников не платятся")
+            f"**Страховые взносы с этой зарплаты {lbl}, ₽**  \n"
+            f"УСН, ОСНО, патент: **{rub(zp_sc / k_period)}** ({zp_pct}{', тариф МСП' if msp else ''}) — "
+            f"зарплата обходится в {rub((payroll + zp_sc) / k_period)}  \n"
+            f"АУСН: **0 ₽** — зарплата обходится в {rub(payroll / k_period)}, взносы за сотрудников не платятся")
     elif payroll:
         zp_box.caption("Укажите количество сотрудников — без него взносы с зарплаты не посчитать.")
 
@@ -1422,13 +1442,17 @@ st.query_params.from_dict({k: encode(v) for k, v in ss["_saved"].items() if v !=
 input_vat = min(input_vat, expenses * VAT / (1 + VAT))
 p = dict(income=income, expenses=expenses, payroll=payroll, staff=int(staff), clients_vat=clients_vat,
          vat_discount=vat_discount, usn_rates=usn_rates, msp=msp, input_vat=input_vat, psn=psn, food=food,
-         saved=dict(ss["_saved"]))
+         saved=dict(ss["_saved"]), period=period)
 
 if income <= 0:
-    st.info("Введите выручку за год в панели слева.")
+    st.info("Введите выручку в панели слева.")
     st.stop()
 
 rows = calc_all(p)
+if k_period == 12:
+    for r in rows:
+        r["Нагрузка в месяц"] = r["Итого"] / 12
+        r["Чистая прибыль в месяц"] = r["Собственнику"] / 12
 available = [r for r in rows if r["Доступен"]]
 best = min(available, key=lambda r: r["Итого"]) if available else None
 years = psn_forecast(p) if psn else None
@@ -1444,6 +1468,11 @@ if best:
     c3.metric("Налоговая нагрузка", rub(best["Итого"]), f"{best['% от дохода']:.1f}% от выручки", delta_color="off")
     c4.metric("Чистая прибыль после налогов", rub(best["Собственнику"]),
               help="Прибыль до налогов минус налоговая нагрузка. У ООО — после НДФЛ с дивидендов.")
+    if k_period == 12:
+        st.markdown(f"**В среднем за месяц:** прибыль до налогов {rub(best['Прибыль до налогов'] / 12)} · "
+                    f"налоговая нагрузка {rub(best['Итого'] / 12)} · чистая прибыль после налогов "
+                    f"{rub(best['Собственнику'] / 12)}. Суммы выше — за год. Налоги платятся не ровно каждый "
+                    "месяц: взносы ИП, налог по итогам года и квартальные платежи распределены неравномерно.")
 
 if years:
     level, text = psn_verdict(years)
@@ -1465,7 +1494,7 @@ with tab_cmp:
     df = pd.DataFrame(rows).sort_values(["Доступен", "Итого"], ascending=[False, True])
     df["Статус"] = df.apply(lambda r: "✅ доступен" if r["Доступен"] else "⛔ " + "; ".join(r["Причины"]), axis=1)
     cols = (["Название"] + COMPONENTS + ["Итого", "% от дохода", "Чистая прибыль", "Собственнику"]
-            + SALARY_COLS + ["Статус"])
+            + SALARY_COLS + [c for c in MONTH_COLS if c in df.columns] + ["Статус"])
     show = df[cols].rename(columns={"Название": "Режим"}).reset_index(drop=True)
     best_name = best["Название"] if best else None
 
@@ -1520,9 +1549,12 @@ with tab_cmp:
         "Собственнику": "Чистая прибыль собственнику ООО (после НДФЛ с дивидендов), ₽",
         "Зарплата": "Зарплата сотрудников, ₽",
         "Зарплата со взносами": "Зарплата вместе со взносами, ₽",
+        "Нагрузка в месяц": "Налоговая нагрузка в среднем за месяц, ₽",
+        "Чистая прибыль в месяц": "Чистая прибыль в среднем за месяц (у ООО — после НДФЛ с дивидендов), ₽",
         "Статус": "Доступен ли",
     }
-    money_cols = COMPONENTS + ["Итого", "Чистая прибыль", "Собственнику"] + SALARY_COLS
+    money_cols = (COMPONENTS + ["Итого", "Чистая прибыль", "Собственнику"] + SALARY_COLS
+                  + [c for c in MONTH_COLS if c in show.columns])
     table = show.copy()
     for c in money_cols:
         table[c] = table[c].map(lambda v: f"{v:,.0f}".replace(",", " "))

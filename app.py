@@ -2072,9 +2072,25 @@ with tab_month:
         shown = [k for k in shown if k != "Общепит"]
     names = dict(MONTHLY_COLS)
     res = pd.DataFrame(m_rows + [m_tot])[["Месяц"] + shown].rename(columns=names)
-    st.dataframe(res.style.format({names[k]: lambda v: f"{v:,.2f}".replace(",", " ").replace(".", ",")
-                                   for k in shown}),
-                 hide_index=True, width="stretch", height=38 * 14)
+    # HTML-таблица, как «Сравнение»: заголовки переносятся по словам, строка «Итого» выделена
+    m_styled = (res.style.format({names[k]: lambda v: f"{v:,.2f}".replace(",", " ").replace(".", ",")
+                                  for k in shown})
+                .apply(lambda row: (["background-color: #C9F29B; font-weight: 600"] * len(row)
+                                    if row["Месяц"] == "Итого за год" else [""] * len(row)), axis=1)
+                .hide(axis="index").set_table_attributes('class="cmp-table m-table"'))
+    st.markdown("""
+<style>
+.cmp-wrap {overflow-x: auto;}
+.cmp-table {border-collapse: collapse; width: 100%; font-size: 14px;}
+.cmp-table th, .cmp-table td {border: 1px solid #DCE8CF; padding: 6px 8px; vertical-align: top;}
+.cmp-table th {background: #E6F8CF; font-weight: 600; text-align: left; white-space: normal;
+               word-break: normal; overflow-wrap: break-word; min-width: 90px;}
+.cmp-table td {text-align: right; white-space: nowrap;}
+.m-table td:first-child {text-align: left; min-width: 110px;}
+</style>
+""", unsafe_allow_html=True)
+    m_html = "".join(line.strip() for line in m_styled.to_html().splitlines())
+    st.markdown(f'<div class="cmp-wrap">{m_html}</div>', unsafe_allow_html=True)
     st.caption("Платёж налога в бюджет: УСН — раз в квартал (аванс до 28-го числа после квартала, за год — до 28 "
                "марта у ООО и до 28 апреля у ИП), АУСН — каждый месяц до 25-го. Взносы учтены в месяце, за который "
                "начислены. Налог УСН «Доходы» уменьшается на взносы, уплаченные в том же квартале: взносы за "

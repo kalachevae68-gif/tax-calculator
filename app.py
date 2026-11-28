@@ -70,6 +70,8 @@ FOOD_TAG = " · льгота общепита"
 COMPONENTS = ["Налог", "Патент", "НДС", "Взносы ИП за себя", "Взносы за сотрудников",
               "НДФЛ с дивидендов", "Потери без НДС", "Доплата зарплаты"]
 OPTIONAL = ("Патент", "Потери без НДС", "Доплата зарплаты")  # графы, которые прячутся, если везде ноль
+# справочно, в нагрузку не входят: зарплата и во сколько она обходится вместе со взносами на каждой системе
+SALARY_COLS = ["Зарплата", "Зарплата со взносами"]
 
 
 def rub(x: float) -> str:
@@ -162,7 +164,7 @@ def input_steps(steps, p):
                       f"средняя зарплата по классу 56 в регионе {rub(p['food']['region'])} × 12 мес. × "
                       f"{p['staff']} чел.; без повышения — {rub(p['raised_from'])}", p["payroll"]))
     elif p["payroll"]:
-        steps.append(("Зарплата сотрудников", "поле «Фонд оплаты труда за год»", p["payroll"]))
+        steps.append(("Зарплата сотрудников", "поле «Зарплата сотрудников за год (начислено)»", p["payroll"]))
 
 
 def food_steps(steps, p, ex: float):
@@ -226,6 +228,12 @@ def result(form, regime, comps, steps, problems, p):
                           "чтобы сравнение с вариантами без льготы было честным", comps["Доплата зарплаты"])]
     total = sum(comps.values())
     pbt = p["income"] - p["expenses"] - base_pay
+    pay, sc = p["payroll"], comps.get("Взносы за сотрудников", 0.0)
+    if pay:
+        steps = steps + [("Зарплата сотрудников вместе со взносами",
+                          f"зарплата {rub(pay)} + взносы с неё {rub(sc)}"
+                          + (" (на этой системе взносов нет)" if not sc else "")
+                          + " — во сколько зарплата обходится бизнесу", pay + sc)]
     names = {"Налог": "налог", "Патент": "патент", "НДС": "НДС", "Взносы ИП за себя": "взносы ИП",
              "Взносы за сотрудников": "взносы за сотрудников", "НДФЛ с дивидендов": "НДФЛ с дивидендов",
              "Потери без НДС": "скидка клиентам", "Доплата зарплаты": "доплата зарплаты"}
@@ -256,6 +264,8 @@ def result(form, regime, comps, steps, problems, p):
         "Прибыль до налогов": pbt,
         "Чистая прибыль": pbt - total + comps["НДФЛ с дивидендов"],
         "Собственнику": pbt - total,
+        "Зарплата": pay,
+        "Зарплата со взносами": pay + sc,
         "Доступен": not problems,
         "Причины": problems,
         "Шаги": steps,
@@ -753,9 +763,9 @@ def warnings(p, best):
     if p["staff"] > USN_STAFF:
         w.append(("error", f"Больше {USN_STAFF} сотрудников — УСН недоступна."))
     if p["staff"] and p["payroll"] / p["staff"] < MROT * 12:
-        w.append(("warning", f"Средняя зарплата ниже МРОТ ({rub(MROT)} в месяц) — проверьте ФОТ."))
+        w.append(("warning", f"Средняя зарплата ниже МРОТ ({rub(MROT)} в месяц) — проверьте зарплату сотрудников."))
     if p["payroll"] and not p["staff"]:
-        w.append(("warning", "Указан ФОТ, но число сотрудников 0 — взносы с ФОТ не посчитаны."))
+        w.append(("warning", "Указана зарплата, но число сотрудников 0 — взносы с зарплаты не посчитаны."))
     if p["expenses"] + p["payroll"] > p["income"]:
         w.append(("warning", "Расходы с зарплатой больше выручки — бизнес в убытке, на УСН «Д−Р» платится минимальный налог."))
     if p["clients_vat"] and best is not None and best["НДС"] == 0:
@@ -833,6 +843,8 @@ XLSX_COLUMNS = [
     ("Прибыль до налогов", "Прибыль до налогов, ₽"),
     ("Чистая прибыль", "Чистая прибыль после налогов, ₽"),
     ("Собственнику", "Чистая прибыль собственнику ООО (после НДФЛ с дивидендов), ₽"),
+    ("Зарплата", "Зарплата сотрудников, ₽"),
+    ("Зарплата со взносами", "Зарплата вместе со взносами, ₽"),
     ("Статус", "Доступен ли"),
 ]
 
@@ -912,7 +924,7 @@ def build_xlsx(p, rows, best, years=None) -> bytes:
         ("Расходы за год", p["expenses"], money),
         ("Входящий НДС к вычету (уже входит в расходы)", p["input_vat"], money),
         ("Количество сотрудников", p["staff"], "0"),
-        ("Фонд оплаты труда за год", p["payroll"], money),
+        ("Зарплата сотрудников за год (начислено)", p["payroll"], money),
         ("Прибыль до налогов (выручка − расходы − зарплата)", p["income"] - p["expenses"] - p["payroll"], money),
         ("Ставка УСН «Доходы», %", rate_d, "0.0"),
         ("Ставка УСН «Доходы минус расходы», %", rate_dr, "0.0"),
@@ -966,7 +978,8 @@ def build_xlsx(p, rows, best, years=None) -> bytes:
     # Лист 2. Сравнение
     ws = wb.create_sheet("Сравнение")
     ordered = sorted(rows, key=lambda r: (not r["Доступен"], r["Итого"]))
-    cols = [(k, h) for k, h in XLSX_COLUMNS if k not in OPTIONAL or any(r[k] for r in rows)]
+    cols = [(k, h) for k, h in XLSX_COLUMNS
+            if k not in OPTIONAL + tuple(SALARY_COLS) or any(r[k] for r in rows)]
     ws.append([h for _, h in cols])
     for c in range(1, len(cols) + 1):
         cell = ws.cell(1, c)
@@ -1260,8 +1273,10 @@ with st.sidebar:
         st.caption(f"Это {input_vat / max_input_vat * 100:.0f}% от максимально возможного НДС в ваших расходах "
                    f"({rub(max_input_vat)}).")
     staff = st.number_input("Количество сотрудников", min_value=0, step=1, key="staff")
-    payroll = money_input("Фонд оплаты труда за год, ₽", "payroll",
-                          help="Начисленная зарплата до вычета НДФЛ, без взносов.")
+    payroll = money_input("Зарплата сотрудников за год (начислено), ₽", "payroll",
+                          help="Начисленная зарплата до вычета НДФЛ, без взносов. Взносы с неё калькулятор "
+                               "считает сам — отдельно по каждой системе налогообложения.")
+    zp_box = st.empty()   # строка «Страховые взносы с зарплаты» — заполняется после выбора тарифа взносов
     clients_vat = st.checkbox("Клиентам важен входящий НДС", key="clients_vat",
                               help="Клиенты — компании на ОСНО, которым нужен вычет НДС.")
     vat_discount = 0
@@ -1292,6 +1307,16 @@ with st.sidebar:
     with st.expander("Тарифы взносов"):
         msp = st.checkbox("Льготный тариф взносов МСП (15% свыше 1,5 МРОТ)", key="msp",
                           help="С 2026 года льгота сохранена не для всех отраслей — уточните по своему ОКВЭД.")
+    if payroll and staff:
+        zp_sc, _ = staff_contrib(payroll, staff, msp)
+        zp_pct = f"{zp_sc / payroll * 100:.1f}%".replace(".", ",")
+        zp_box.markdown(
+            f"**Страховые взносы с этой зарплаты, ₽**  \n"
+            f"УСН, ОСНО, патент: **{rub(zp_sc)}** ({zp_pct}{', тариф МСП' if msp else ''}) — "
+            f"зарплата обходится в {rub(payroll + zp_sc)}  \n"
+            f"АУСН: **0 ₽** — зарплата обходится в {rub(payroll)}, взносы за сотрудников не платятся")
+    elif payroll:
+        zp_box.caption("Укажите количество сотрудников — без него взносы с зарплаты не посчитать.")
 
     st.subheader("Патент")
     psn = None
@@ -1439,7 +1464,8 @@ tab_cmp, tab_psn, tab_food, tab_detail, tab_warn, tab_about = st.tabs(
 with tab_cmp:
     df = pd.DataFrame(rows).sort_values(["Доступен", "Итого"], ascending=[False, True])
     df["Статус"] = df.apply(lambda r: "✅ доступен" if r["Доступен"] else "⛔ " + "; ".join(r["Причины"]), axis=1)
-    cols = ["Название"] + COMPONENTS + ["Итого", "% от дохода", "Чистая прибыль", "Собственнику", "Статус"]
+    cols = (["Название"] + COMPONENTS + ["Итого", "% от дохода", "Чистая прибыль", "Собственнику"]
+            + SALARY_COLS + ["Статус"])
     show = df[cols].rename(columns={"Название": "Режим"}).reset_index(drop=True)
     best_name = best["Название"] if best else None
 
@@ -1492,15 +1518,17 @@ with tab_cmp:
         "% от дохода": "Налоговая нагрузка, % от выручки",
         "Чистая прибыль": "Чистая прибыль после налогов, ₽",
         "Собственнику": "Чистая прибыль собственнику ООО (после НДФЛ с дивидендов), ₽",
+        "Зарплата": "Зарплата сотрудников, ₽",
+        "Зарплата со взносами": "Зарплата вместе со взносами, ₽",
         "Статус": "Доступен ли",
     }
-    money_cols = COMPONENTS + ["Итого", "Чистая прибыль", "Собственнику"]
+    money_cols = COMPONENTS + ["Итого", "Чистая прибыль", "Собственнику"] + SALARY_COLS
     table = show.copy()
     for c in money_cols:
         table[c] = table[c].map(lambda v: f"{v:,.0f}".replace(",", " "))
     table.loc[~table["Режим"].str.startswith("ООО"), "Собственнику"] = "—"
     table["% от дохода"] = table["% от дохода"].map(lambda v: f"{v:.1f}%".replace(".", ","))
-    table = table.drop(columns=[c for c in OPTIONAL if not table[c].ne("0").any()])
+    table = table.drop(columns=[c for c in OPTIONAL + tuple(SALARY_COLS) if not table[c].ne("0").any()])
     table = table.rename(columns=names_map)
 
     def highlight(row):

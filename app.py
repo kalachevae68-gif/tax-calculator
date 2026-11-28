@@ -1152,6 +1152,252 @@ def load_xlsx(file) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Помесячный расчёт: одна система, выручка / расходы / зарплата по месяцам.
+# Налог считается нарастающим итогом с начала года, как его считает закон: УСН — авансы за квартал,
+# полугодие, 9 месяцев и налог за год; АУСН — каждый месяц. Минимальный налог — только по итогам года.
+# Те же формулы пишутся в Excel, чтобы там можно было менять цифры по месяцам.
+# ---------------------------------------------------------------------------
+MONTH_NAMES = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь",
+               "Октябрь", "Ноябрь", "Декабрь"]
+MONTHLY_REGIMES = {
+    "УСН «Доходы»": "УСН Д",
+    "УСН «Доходы минус расходы»": "УСН ДР",
+    "АУСН «Доходы» 8%": "АУСН Д",
+    "АУСН «Доходы минус расходы» 20%": "АУСН ДР",
+}
+MONTHLY_COLS = [  # ключ, заголовок
+    ("Выручка", "Выручка с НДС"), ("Расходы", "Расходы"), ("Зарплата", "Зарплата"),
+    ("Общепит", "Выручка общепита без НДС"), ("НДС", "НДС к уплате"), ("Доход", "Доход для налога"),
+    ("Доход нараст", "Доход с начала года"), ("Взносы сотр", "Взносы за сотрудников"),
+    ("Взносы ИП фикс", "Взносы ИП фиксированные"), ("1% нараст", "Взносы ИП 1% с начала года"),
+    ("База нараст", "Налоговая база с начала года"), ("Налог по ставке нараст", "Налог по ставке с начала года"),
+    ("Уменьшение нараст", "Уменьшение на взносы с начала года"), ("Мин налог", "Минимальный налог (за год)"),
+    ("Налог нараст", "Налог к уплате с начала года"), ("Налог за месяц", "Налог за месяц"),
+    ("Нагрузка", "Налоговая нагрузка за месяц"), ("Прибыль", "Прибыль до налогов"),
+    ("Чистая", "Чистая прибыль после налогов"), ("Платёж", "Платёж налога в бюджет"),
+]
+# суммы за год — сложением месяцев; «нарастающие» — значение декабря
+MONTHLY_SUM = ("Выручка", "Расходы", "Зарплата", "Общепит", "НДС", "Доход", "Взносы сотр", "Взносы ИП фикс",
+               "Налог за месяц", "Нагрузка", "Прибыль", "Чистая", "Платёж")
+
+
+def monthly_params(regime, form, usn_rate, vat, share, start, staff, msp) -> dict:
+    code = MONTHLY_REGIMES[regime]
+    rate = {"УСН Д": usn_rate[0], "УСН ДР": usn_rate[1], "АУСН Д": 8.0, "АУСН ДР": 20.0}[code]
+    ausn = code.startswith("АУСН")
+    return dict(regime=regime, code=code, form=form, rate=rate, ausn=ausn,
+                vat=0.0 if ausn else float(vat), share=0.0 if ausn else float(share), start=int(start),
+                staff=int(staff), msp=bool(msp), fixed=IP_FIXED if form == "ИП" and not ausn else 0.0,
+                thr=IP_1PCT_THRESHOLD, cap=IP_1PCT_CAP, base=INS_BASE, mrot=MROT, injury=INJURY * 100,
+                min_rate={"УСН ДР": 1.0, "АУСН ДР": 3.0}.get(code, 0.0), year=CALC_YEAR)
+
+
+def monthly_calc(m: dict, months: list) -> list:
+    """months — 12 словарей {Выручка, Расходы, Зарплата}. Возвращает 12 строк расчёта (как формулы в Excel)."""
+    out, c = [], dict(inc=0.0, exp=0.0, pay=0.0, sc=0.0, fix=0.0)
+    prev_k = prev_tax = 0.0
+    ip_usn = m["form"] == "ИП" and not m["ausn"]
+    for i, mo in enumerate(months, start=1):
+        b, e, d = float(mo["Выручка"] or 0), float(mo["Расходы"] or 0), float(mo["Зарплата"] or 0)
+        food = 0.0 if m["ausn"] else b * (m["share"] / 100 if i >= m["start"] else 0)
+        vat = (b - food) * m["vat"] / (100 + m["vat"])
+        inc = b - vat
+        sc = 0.0
+        if m["staff"] and not m["ausn"]:
+            per = d / m["staff"]
+            if m["msp"]:
+                main = min(per, 1.5 * m["mrot"]) * 0.30 + max(per - 1.5 * m["mrot"], 0) * 0.15
+            else:
+                room = max(m["base"] - c["pay"] / m["staff"], 0)
+                main = min(per, room) * 0.30 + max(per - room, 0) * 0.151
+            sc = m["staff"] * (main + per * m["injury"] / 100)
+        fix = m["fixed"] / 12 if ip_usn else 0.0
+        c["inc"] += inc; c["exp"] += e; c["pay"] += d; c["sc"] += sc; c["fix"] += fix
+        if ip_usn:
+            b1 = c["inc"] if m["code"] == "УСН Д" else c["inc"] - c["exp"] - c["pay"] - c["sc"]
+            k = min(max(b1 - m["thr"], 0) * 0.01, m["cap"])
+        else:
+            k = 0.0
+        if m["code"] in ("УСН Д", "АУСН Д"):
+            base = c["inc"]
+        else:
+            base = c["inc"] - c["exp"] - c["pay"] - c["sc"] - c["fix"] - k
+        by_rate = max(base, 0) * m["rate"] / 100
+        if m["code"] == "УСН Д":
+            contrib = c["sc"] + c["fix"] + k
+            reduce = min(contrib, by_rate * 0.5) if m["staff"] else min(contrib, by_rate)
+        else:
+            reduce = 0.0
+        min_tax = c["inc"] * m["min_rate"] / 100 if i == 12 else 0.0
+        tax = max(by_rate - reduce, min_tax)
+        month_tax = tax - prev_tax
+        load = month_tax + vat + sc + fix + (k - prev_k)
+        out.append({"Месяц": MONTH_NAMES[i - 1], "Выручка": b, "Расходы": e, "Зарплата": d, "Общепит": food,
+                    "НДС": vat, "Доход": inc, "Доход нараст": c["inc"], "Взносы сотр": sc, "Взносы ИП фикс": fix,
+                    "1% нараст": k, "База нараст": base, "Налог по ставке нараст": by_rate,
+                    "Уменьшение нараст": reduce, "Мин налог": min_tax, "Налог нараст": tax,
+                    "Налог за месяц": month_tax, "Нагрузка": load, "Прибыль": b - e - d, "Чистая": b - e - d - load,
+                    "Платёж": 0.0})
+        prev_k, prev_tax = k, tax
+    for i, r in enumerate(out, start=1):  # УСН платится раз в квартал, АУСН — каждый месяц
+        if m["ausn"]:
+            r["Платёж"] = r["Налог за месяц"]
+        elif i % 3 == 0:
+            r["Платёж"] = sum(x["Налог за месяц"] for x in out[i - 3:i])
+    return out
+
+
+def monthly_total(rows: list) -> dict:
+    t = {"Месяц": "Итого за год"}
+    for k, _ in MONTHLY_COLS:
+        t[k] = sum(r[k] for r in rows) if k in MONTHLY_SUM else rows[-1][k]
+    return t
+
+
+def monthly_xlsx(m: dict, rows: list) -> bytes:
+    """Excel с формулами: жёлтые ячейки (выручка, расходы, зарплата по месяцам, параметры) можно менять."""
+    import io
+
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "По месяцам"
+    money = '#,##0.00'
+    bold = Font(bold=True)
+    inp = PatternFill("solid", fgColor="FFF2B3")
+    head = PatternFill("solid", fgColor="E6F8CF")
+    tot = PatternFill("solid", fgColor="C9F29B")
+    thin = Side(style="thin", color="D0D0D0")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    wrap = Alignment(wrap_text=True, vertical="top")
+
+    ws["A1"] = f"{m['form']} · {m['regime']} — расчёт по месяцам, {m['year']} год"
+    ws["A1"].font = Font(bold=True, size=14)
+    ws["A2"] = ("Жёлтые ячейки можно менять: выручку, расходы и зарплату по месяцам и параметры. Остальное "
+                "пересчитается само. Налог считается нарастающим итогом с начала года, как в декларации.")
+    params = [  # строка, подпись, значение, формат
+        ("Система (не менять — формулы под неё)", m["code"], None),
+        ("Форма: ИП или ООО", m["form"], None),
+        ("Ставка налога, %", m["rate"], "0.0"),
+        ("Ставка НДС на УСН, % (0 — освобождение по ст. 145)", m["vat"], "0"),
+        ("Доля выручки от общепита (освобождена от НДС), %", m["share"], "0"),
+        ("Освобождение общепита действует с месяца №", m["start"], "0"),
+        ("Количество сотрудников", m["staff"], "0"),
+        ("Тариф взносов МСП: 1 — да, 0 — нет", 1 if m["msp"] else 0, "0"),
+        ("Взносы ИП фиксированные за год", m["fixed"], money),
+        ("Взносы ИП 1%: с дохода свыше", m["thr"], money),
+        ("Взносы ИП 1%: не больше", m["cap"], money),
+        ("Предельная база взносов на сотрудника за год", m["base"], money),
+        ("МРОТ в месяц", m["mrot"], money),
+        ("Взносы «на травматизм», %", m["injury"], "0.0"),
+        ("Минимальный налог за год, % от дохода", m["min_rate"], "0.0"),
+    ]
+    P = {}
+    for n, (label, value, fmt) in enumerate(params, start=4):
+        ws.cell(n, 1, label)
+        cell = ws.cell(n, 2, value)
+        cell.fill, cell.border = inp, border
+        if fmt:
+            cell.number_format = fmt
+        P[n - 4] = f"$B${n}"
+    (SYS, FORM, RATE, VAT, SHARE, START, STAFF, MSP, FIX, THR, CAP, BASE, MROT_, INJ, MINR) = (P[i] for i in range(15))
+    AUSN = f'LEFT({SYS},4)="АУСН"'
+    IPUSN = f'AND({FORM}="ИП",NOT({AUSN}))'
+
+    h = 4 + len(params) + 1
+    keys = ["Месяц"] + [k for k, _ in MONTHLY_COLS]
+    heads = ["Месяц"] + [t for _, t in MONTHLY_COLS]
+    col = {k: get_column_letter(i) for i, k in enumerate(keys, start=1)}
+    for i, t in enumerate(heads, start=1):
+        cell = ws.cell(h, i, t)
+        cell.font, cell.fill, cell.alignment, cell.border = bold, head, wrap, border
+    ws.row_dimensions[h].height = 48
+    f0 = h + 1
+    for i in range(1, 13):
+        r = f0 + i - 1
+        L = {k: f"{c}{r}" for k, c in col.items()}
+        rng = lambda k: f"{col[k]}${f0}:{col[k]}{r}"       # с января по этот месяц
+        prv = lambda k: f"{col[k]}{r - 1}" if i > 1 else "0"
+        mo = rows[i - 1]
+        f = {
+            "Месяц": MONTH_NAMES[i - 1],
+            "Выручка": mo["Выручка"], "Расходы": mo["Расходы"], "Зарплата": mo["Зарплата"],
+            "Общепит": f"=IF({AUSN},0,{L['Выручка']}*IF({i}>={START},{SHARE}/100,0))",
+            "НДС": f"=IF({AUSN},0,({L['Выручка']}-{L['Общепит']})*{VAT}/(100+{VAT}))",
+            "Доход": f"={L['Выручка']}-{L['НДС']}",
+            "Доход нараст": f"=SUM({rng('Доход')})",
+            "Взносы сотр": (f"=IF(OR({AUSN},{STAFF}=0),0,{STAFF}*(IF({MSP}=1,"
+                            f"MIN({L['Зарплата']}/{STAFF},1.5*{MROT_})*0.3+MAX({L['Зарплата']}/{STAFF}-1.5*{MROT_},0)*0.15,"
+                            f"MIN({L['Зарплата']}/{STAFF},MAX({BASE}-{('SUM(' + col['Зарплата'] + '$' + str(f0) + ':' + col['Зарплата'] + str(r - 1) + ')') if i > 1 else '0'}/{STAFF},0))*0.3"
+                            f"+MAX({L['Зарплата']}/{STAFF}-MAX({BASE}-{('SUM(' + col['Зарплата'] + '$' + str(f0) + ':' + col['Зарплата'] + str(r - 1) + ')') if i > 1 else '0'}/{STAFF},0),0)*0.151)"
+                            f"+{L['Зарплата']}/{STAFF}*{INJ}/100))"),
+            "Взносы ИП фикс": f"=IF({IPUSN},{FIX}/12,0)",
+            "1% нараст": (f"=IF({IPUSN},MIN(MAX(IF({SYS}=\"УСН Д\",{L['Доход нараст']},"
+                          f"{L['Доход нараст']}-SUM({rng('Расходы')})-SUM({rng('Зарплата')})-SUM({rng('Взносы сотр')}))"
+                          f"-{THR},0)*0.01,{CAP}),0)"),
+            "База нараст": (f"=IF(OR({SYS}=\"УСН Д\",{SYS}=\"АУСН Д\"),{L['Доход нараст']},{L['Доход нараст']}"
+                            f"-SUM({rng('Расходы')})-SUM({rng('Зарплата')})-SUM({rng('Взносы сотр')})"
+                            f"-SUM({rng('Взносы ИП фикс')})-{L['1% нараст']})"),
+            "Налог по ставке нараст": f"=MAX({L['База нараст']},0)*{RATE}/100",
+            "Уменьшение нараст": (f"=IF({SYS}=\"УСН Д\",MIN(SUM({rng('Взносы сотр')})+SUM({rng('Взносы ИП фикс')})"
+                                  f"+{L['1% нараст']},{L['Налог по ставке нараст']}*IF({STAFF}>0,0.5,1)),0)"),
+            "Мин налог": f"={L['Доход нараст']}*{MINR}/100" if i == 12 else 0,
+            "Налог нараст": f"=MAX({L['Налог по ставке нараст']}-{L['Уменьшение нараст']},{L['Мин налог']})",
+            "Налог за месяц": f"={L['Налог нараст']}-{prv('Налог нараст')}",
+            "Нагрузка": (f"={L['Налог за месяц']}+{L['НДС']}+{L['Взносы сотр']}+{L['Взносы ИП фикс']}"
+                         f"+{L['1% нараст']}-{prv('1% нараст')}"),
+            "Прибыль": f"={L['Выручка']}-{L['Расходы']}-{L['Зарплата']}",
+            "Чистая": f"={L['Прибыль']}-{L['Нагрузка']}",
+            "Платёж": (f"=IF({AUSN},{L['Налог за месяц']},"
+                       + (f"SUM({col['Налог за месяц']}{r - 2}:{col['Налог за месяц']}{r})" if i % 3 == 0 else "0")
+                       + ")"),
+        }
+        for k, v in f.items():
+            cell = ws[L[k]]
+            cell.value = v
+            cell.border = border
+            if k != "Месяц":
+                cell.number_format = money
+            if k in ("Выручка", "Расходы", "Зарплата"):
+                cell.fill = inp
+    tr = f0 + 12
+    ws.cell(tr, 1, "Итого за год")
+    for k in keys:
+        cell = ws[f"{col[k]}{tr}"]
+        if k != "Месяц":
+            cell.value = (f"=SUM({col[k]}{f0}:{col[k]}{tr - 1})" if k in MONTHLY_SUM else f"={col[k]}{tr - 1}")
+            cell.number_format = money
+        cell.font, cell.fill, cell.border = bold, tot, border
+    ws.cell(tr + 2, 1, "Налоговая нагрузка за год, % от выручки")
+    ws.cell(tr + 2, 2, f"=IF({col['Выручка']}{tr}=0,0,{col['Нагрузка']}{tr}/{col['Выручка']}{tr})").number_format = "0.0%"
+    notes = [
+        "Как читать. «С начала года» — нарастающий итог, как в декларации: УСН считается за квартал, полугодие, "
+        "9 месяцев и год, налог за месяц — разница между соседними месяцами.",
+        "Платёж налога в бюджет: УСН — раз в квартал (аванс до 28-го числа после квартала, за год — до 28 марта "
+        "у ООО и до 28 апреля у ИП); АУСН — каждый месяц, до 25-го числа следующего месяца.",
+        "Взносы за сотрудников и взносы ИП учтены в том месяце, за который начислены. Для уменьшения УСН "
+        "«Доходы» взносы за сотрудников должны быть уплачены в том же периоде: взносы за декабрь, уплаченные "
+        "в январе, уменьшают налог уже следующего года.",
+        "Минимальный налог (1% на УСН «Доходы минус расходы», 3% на АУСН «Доходы минус расходы») сравнивается "
+        "с обычным только по итогам года — в декабре.",
+        "У ООО не показан НДФЛ с дивидендов собственника.",
+    ]
+    for n, t in enumerate(notes, start=tr + 4):
+        ws.cell(n, 1, t)
+    ws.column_dimensions["A"].width = 48
+    ws.column_dimensions["B"].width = 16
+    for i in range(3, len(keys) + 1):
+        ws.column_dimensions[get_column_letter(i)].width = 16
+    ws.freeze_panes = ws.cell(f0, 2)
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
 # Интерфейс
 # ---------------------------------------------------------------------------
 st.set_page_config(page_title="Калькулятор налогов", page_icon="🧮", layout="wide")
@@ -1460,9 +1706,9 @@ if food:
     else:
         st.success("**Общепит.** Освобождение от НДС по подп. 38 п. 3 ст. 149 НК есть: все условия выполнены.")
 
-tab_cmp, tab_psn, tab_food, tab_detail, tab_warn, tab_about = st.tabs(
-    ["📊 Сравнение", "🗓 Патент по годам", "🍽 Общепит", "🔍 Подробный расчёт", "⚠️ Предупреждения",
-     "ℹ️ Допущения"])
+tab_cmp, tab_month, tab_psn, tab_food, tab_detail, tab_warn, tab_about = st.tabs(
+    ["📊 Сравнение", "📅 По месяцам", "🗓 Патент по годам", "🍽 Общепит", "🔍 Подробный расчёт",
+     "⚠️ Предупреждения", "ℹ️ Допущения"])
 
 with tab_cmp:
     df = pd.DataFrame(rows).sort_values(["Доступен", "Итого"], ascending=[False, True])
@@ -1685,6 +1931,82 @@ with tab_food:
         st.caption("Как считается: освобождается выручка общепита (доля из поля слева), остальная облагается НДС. "
                    "Входной НДС принимается к вычету только в доле облагаемой выручки, остальной остаётся в расходах. "
                    "Ставка 5% или 7% на УСН определяется по всем доходам.")
+
+with tab_month:
+    st.markdown("**Расчёт по месяцам.** Выберите систему и впишите выручку, расходы и зарплату каждого месяца — "
+                "налоги пересчитаются сразу. Сначала месяцы заполнены годовыми цифрами слева, делёнными на 12. "
+                "Налог считается нарастающим итогом с начала года, как в декларации.")
+    mc1, mc2, mc3 = st.columns(3)
+    m_regime = mc1.selectbox("Система", list(MONTHLY_REGIMES), key="m_regime")
+    m_form = mc2.radio("Кто", ["ИП", "ООО"], horizontal=True, key="m_form")
+    m_ausn = MONTHLY_REGIMES[m_regime].startswith("АУСН")
+    food_ok = bool(food) and not food["problems"]
+    if m_ausn:
+        mc3.caption("На АУСН НДС и страховые взносы за сотрудников и за себя не платятся.")
+        m_vat, m_share, m_start = 0, 0, 1
+    else:
+        m_vat = mc3.selectbox("НДС на УСН", [0, 5, 7], key="m_vat",
+                              index=1 if income > USN_VAT_FREE else 0,
+                              format_func=lambda v: "без НДС (освобождение по ст. 145)" if v == 0 else f"{v}%",
+                              help=f"Без НДС — если доход за прошлый год не больше {rub(USN_VAT_FREE)}.")
+        mc4, mc5 = st.columns(2)
+        m_share = mc4.number_input("Доля выручки от общепита, освобождённая от НДС, %", 0, 100, key="m_share",
+                                   value=int(food["share"]) if food_ok else 0,
+                                   help="Освобождение по подп. 38 п. 3 ст. 149 НК. 0 — льготы нет.")
+        m_start = mc5.number_input("Освобождение действует с месяца №", 1, 12, key="m_start",
+                                   value=13 - food["months"] if food_ok else 1)
+    mp = monthly_params(m_regime, m_form, usn_rates[m_form][0::2], m_vat, m_share, m_start, int(staff), msp)
+
+    def even(total):
+        part = round(total / 12, 2)
+        return [part] * 11 + [round(total - part * 11, 2)]
+    seed = pd.DataFrame({"Месяц": MONTH_NAMES, "Выручка": even(income), "Расходы": even(expenses),
+                         "Зарплата": even(payroll)})
+    # таблица заполняется заново, когда меняются годовые цифры слева
+    m_key = f"m_edit_{income}_{expenses}_{payroll}"
+    edited = st.data_editor(
+        seed, key=m_key, hide_index=True, disabled=["Месяц"], width="stretch",
+        column_config={
+            "Выручка": st.column_config.NumberColumn("Выручка с НДС, ₽", min_value=0, format="%.2f"),
+            "Расходы": st.column_config.NumberColumn("Расходы без зарплаты, ₽", min_value=0, format="%.2f"),
+            "Зарплата": st.column_config.NumberColumn("Зарплата сотрудников (начислено), ₽", min_value=0,
+                                                      format="%.2f"),
+        })
+    m_rows = monthly_calc(mp, edited.to_dict("records"))
+    m_tot = monthly_total(m_rows)
+    t1, t2, t3, t4 = st.columns(4)
+    t1.metric("Выручка за год", rub(m_tot["Выручка"]))
+    t2.metric("Налоговая нагрузка за год", rub(m_tot["Нагрузка"]),
+              f"{m_tot['Нагрузка'] / m_tot['Выручка'] * 100:.1f}% от выручки".replace(".", ",")
+              if m_tot["Выручка"] else None, delta_color="off")
+    t3.metric("Налог к уплате за год", rub(m_tot["Налог нараст"]))
+    t4.metric("Чистая прибыль после налогов", rub(m_tot["Чистая"]))
+    shown = [k for k, _ in MONTHLY_COLS if k not in ("Выручка", "Расходы", "Зарплата")]
+    if m_ausn:
+        shown = [k for k in shown if k not in ("Общепит", "НДС", "Взносы сотр", "Взносы ИП фикс", "1% нараст",
+                                               "Уменьшение нараст")]
+    elif m_form == "ООО":
+        shown = [k for k in shown if k not in ("Взносы ИП фикс", "1% нараст")]
+    if MONTHLY_REGIMES[m_regime] not in ("УСН ДР", "АУСН ДР"):
+        shown.remove("Мин налог")
+    if MONTHLY_REGIMES[m_regime] != "УСН Д":
+        shown = [k for k in shown if k != "Уменьшение нараст"]
+    if not m_share:
+        shown = [k for k in shown if k != "Общепит"]
+    names = dict(MONTHLY_COLS)
+    res = pd.DataFrame(m_rows + [m_tot])[["Месяц"] + shown].rename(columns=names)
+    st.dataframe(res.style.format({names[k]: lambda v: f"{v:,.2f}".replace(",", " ").replace(".", ",")
+                                   for k in shown}),
+                 hide_index=True, width="stretch", height=38 * 14)
+    st.caption("Платёж налога в бюджет: УСН — раз в квартал (аванс до 28-го числа после квартала, за год — до 28 "
+               "марта у ООО и до 28 апреля у ИП), АУСН — каждый месяц до 25-го. Взносы учтены в месяце, за который "
+               "начислены. Налог УСН «Доходы» уменьшается на взносы, уплаченные в том же квартале: взносы за "
+               "сотрудников за декабрь, уплаченные в январе, уменьшают налог уже следующего года. Минимальный "
+               "налог сравнивается с обычным только по итогам года."
+               + (" У ООО не показан НДФЛ с дивидендов собственника." if m_form == "ООО" else ""))
+    st.download_button("📥 Скачать помесячный расчёт в Excel (с формулами)", monthly_xlsx(mp, m_rows),
+                       file_name=f"Расчёт по месяцам — {m_form} {m_regime}.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 with tab_detail:
     names = [r["Название"] for r in rows]

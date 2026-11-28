@@ -2020,8 +2020,12 @@ with tab_month:
     else:
         m_vat = mc3.selectbox("НДС на УСН", [0, 5, 7], key="m_vat",
                               index=1 if income > USN_VAT_FREE else 0,
-                              format_func=lambda v: "без НДС (освобождение по ст. 145)" if v == 0 else f"{v}%",
-                              help=f"Без НДС — если доход за прошлый год не больше {rub(USN_VAT_FREE)}.")
+                              format_func=lambda v: (f"без НДС: доход до {rub(USN_VAT_FREE)} (ст. 145), не общепит" if v == 0
+                                                     else f"{v}%"),
+                              help=f"«Без НДС» — общее освобождение УСН по ст. 145 НК: доход за прошлый год "
+                                   f"не больше {rub(USN_VAT_FREE)}. Это не льгота общепита. Если доход больше — "
+                                   "выберите 5% или 7%, а льготу общепита задайте полем «Доля выручки от "
+                                   "общепита» ниже: она освободит от НДС свою часть выручки.")
         mc4, mc5 = st.columns(2)
         m_share = mc4.number_input("Доля выручки от общепита, освобождённая от НДС, %", 0, 100, key="m_share",
                                    value=int(food["share"]) if food_ok else 0,

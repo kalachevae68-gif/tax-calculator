@@ -2071,6 +2071,11 @@ with tab_month:
     if not m_share:
         shown = [k for k in shown if k != "Общепит"]
     names = dict(MONTHLY_COLS)
+    if MONTHLY_REGIMES[m_regime] == "УСН ДР":  # взносы здесь — расход, а не вычет из налога
+        names["1% нараст"] = "Взносы ИП 1% с начала года — расход, уменьшает базу"
+        names["База нараст"] = "Налоговая база с начала года: доход − расходы − зарплата − все взносы"
+    elif MONTHLY_REGIMES[m_regime] == "УСН Д":
+        names["1% нараст"] = "Взносы ИП 1% с начала года — уменьшают налог"
     res = pd.DataFrame(m_rows + [m_tot])[["Месяц"] + shown].rename(columns=names)
     # HTML-таблица, как «Сравнение»: заголовки переносятся по словам, строка «Итого» выделена
     m_styled = (res.style.format({names[k]: lambda v: f"{v:,.2f}".replace(",", " ").replace(".", ",")

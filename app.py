@@ -1688,7 +1688,7 @@ with st.sidebar:
                                 help="По РСВ: сумма строк 140 минус строки 160 подразделов 3.2.1 за все месяцы. "
                                      "ГПД, самозанятые и дивиденды не входят.")
             f_staff = st.number_input("Среднесписочная численность за год, чел.", min_value=0.0, step=0.01,
-                                      format="%.2f", key="food_staff",
+                                      format="localized", key="food_staff",
                                       help="С двумя знаками, как в П-4 (письмо Минфина от 05.05.2025 "
                                            "№ 03-07-07/44576). Считается так: численность каждого месяца "
                                            "(дни в штате ÷ дни в месяце) сложить и разделить на 12. Пример: работник "
@@ -2040,10 +2040,10 @@ with tab_month:
     edited = st.data_editor(
         seed, key=m_key, hide_index=True, disabled=["Месяц"], width="stretch",
         column_config={
-            "Выручка": st.column_config.NumberColumn("Выручка с НДС, ₽", min_value=0, format="%.2f"),
-            "Расходы": st.column_config.NumberColumn("Расходы без зарплаты, ₽", min_value=0, format="%.2f"),
+            "Выручка": st.column_config.NumberColumn("Выручка с НДС, ₽", min_value=0, format="localized"),
+            "Расходы": st.column_config.NumberColumn("Расходы без зарплаты, ₽", min_value=0, format="localized"),
             "Зарплата": st.column_config.NumberColumn("Зарплата сотрудников (начислено), ₽", min_value=0,
-                                                      format="%.2f"),
+                                                      format="localized"),
         })
     m_rows = monthly_calc(mp, edited.to_dict("records"))
     m_tot = monthly_total(m_rows)

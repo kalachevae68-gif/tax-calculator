@@ -1247,6 +1247,48 @@ def monthly_calc(m: dict, months: list) -> list:
     return out
 
 
+MONTHS_GEN = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября",
+              "ноября", "декабря"]
+
+
+def monthly_payments(m: dict) -> list:
+    """Платёжный календарь: что, до какого числа и из каких строк расчёта по месяцам.
+    Каждый платёж: {date: (год, месяц, день), what, refs: [(ключ, № месяца)], factor}."""
+    y, out = m["year"], []
+
+    def add(date, what, refs, factor=1.0):
+        out.append(dict(date=date, what=what, refs=refs, factor=factor))
+
+    def nxt(i):  # месяц после i-го: (год, месяц)
+        return (y + 1, 1) if i == 12 else (y, i + 1)
+    if m["ausn"]:
+        for i in range(1, 13):
+            yy, mm = nxt(i)
+            add((yy, mm, 25), f"Налог АУСН за {MONTH_NAMES[i - 1].lower()}", [("Налог за месяц", i)])
+        return sorted(out, key=lambda p: p["date"])
+    for q in range(1, 5):
+        months = [3 * q - 2, 3 * q - 1, 3 * q]
+        if m["vat"]:
+            for k in range(3):  # НДС за квартал — тремя равными частями в следующие три месяца
+                mm = 3 * q + 1 + k
+                add((y + (mm > 12), (mm - 1) % 12 + 1, 28), f"НДС за {q} квартал, {k + 1}/3",
+                    [("НДС", i) for i in months], 1 / 3)
+        if q < 4:
+            add((y, 3 * q + 1, 28), f"Аванс УСН за {['I квартал', 'полугодие', '9 месяцев'][q - 1]}",
+                [("Платёж", 3 * q)])
+        else:
+            add((y + 1, 4 if m["form"] == "ИП" else 3, 28), "Налог УСН за год (доплата)", [("Платёж", 12)])
+    if m["staff"]:
+        for i in range(1, 13):
+            yy, mm = nxt(i)
+            add((yy, mm, 28), f"Взносы за сотрудников за {MONTH_NAMES[i - 1].lower()}", [("Взносы сотр", i)])
+    if m["form"] == "ИП":
+        add((y, 12, 28), "Взносы ИП за себя фиксированные (можно частями в течение года)",
+            [("Взносы ИП фикс", i) for i in range(1, 13)])
+        add((y + 1, 7, 1), "Взносы ИП за себя 1% с дохода свыше 300 000 ₽", [("1% нараст", 12)])
+    return sorted(out, key=lambda p: p["date"])
+
+
 def monthly_total(rows: list) -> dict:
     t = {"Месяц": "Итого за год"}
     for k, _ in MONTHLY_COLS:
@@ -1392,6 +1434,37 @@ def monthly_xlsx(m: dict, rows: list) -> bytes:
     for i in range(3, len(keys) + 1):
         ws.column_dimensions[get_column_letter(i)].width = 16
     ws.freeze_panes = ws.cell(f0, 2)
+
+    # Лист 2. Платёжный календарь — формулы ссылаются на лист «По месяцам»
+    pc = wb.create_sheet("Платёжный календарь")
+    pc["A1"] = "Платёжный календарь: что, до какого числа и сколько платить"
+    pc["A1"].font = Font(bold=True, size=14)
+    pc.append([])
+    pc.append(["Срок уплаты", "Что платим", "Сумма, ₽"])
+    for c in range(1, 4):
+        cell = pc.cell(3, c)
+        cell.font, cell.fill, cell.border = bold, head, border
+    first = 4
+    for pay in monthly_payments(m):
+        yy, mm, dd = pay["date"]
+        refs = "+".join(f"'По месяцам'!{col[k]}{f0 + i - 1}" for k, i in pay["refs"])
+        formula = f"=({refs})/3" if pay["factor"] != 1 else f"={refs}"
+        pc.append([f"{dd} {MONTHS_GEN[mm - 1]} {yy}", pay["what"], formula])
+        pc.cell(pc.max_row, 3).number_format = money
+        for c in range(1, 4):
+            pc.cell(pc.max_row, c).border = border
+    last = pc.max_row
+    pc.append(["Итого", "", f"=SUM(C{first}:C{last})"])
+    pc.cell(pc.max_row, 3).number_format = money
+    for c in range(1, 4):
+        cell = pc.cell(pc.max_row, c)
+        cell.font, cell.fill, cell.border = bold, tot, border
+    pc.append([])
+    pc.append(["Итого совпадает с налоговой нагрузкой за год на листе «По месяцам». Аванс УСН уже уменьшен на "
+               "взносы — платите ровно эту сумму."])
+    pc.column_dimensions["A"].width = 20
+    pc.column_dimensions["B"].width = 62
+    pc.column_dimensions["C"].width = 18
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
@@ -2004,6 +2077,30 @@ with tab_month:
                "сотрудников за декабрь, уплаченные в январе, уменьшают налог уже следующего года. Минимальный "
                "налог сравнивается с обычным только по итогам года."
                + (" У ООО не показан НДФЛ с дивидендов собственника." if m_form == "ООО" else ""))
+    st.markdown("#### 🗓 Платёжный календарь: что, когда и сколько платить")
+    pays = []
+    for pay in monthly_payments(mp):
+        yy, mm, dd = pay["date"]
+        amount = pay["factor"] * sum(m_rows[i - 1][k] for k, i in pay["refs"])
+        if round(amount, 2):
+            pays.append({"Срок уплаты": f"{dd} {MONTHS_GEN[mm - 1]} {yy}", "Что платим": pay["what"],
+                         "Сумма, ₽": amount, "_m": f"{MONTH_NAMES[mm - 1]} {yy}", "_k": (yy, mm)})
+    if pays:
+        pdf = pd.DataFrame(pays)
+        by_month = (pdf.groupby(["_k", "_m"], sort=True)["Сумма, ₽"].sum().reset_index()
+                    .rename(columns={"_m": "Месяц платежа", "Сумма, ₽": "Всего заплатить, ₽"}))
+        fmt_rub = lambda v: f"{v:,.2f}".replace(",", " ").replace(".", ",")
+        pc1, pc2 = st.columns([3, 2])
+        pc1.dataframe(pdf[["Срок уплаты", "Что платим", "Сумма, ₽"]].style.format({"Сумма, ₽": fmt_rub}),
+                      hide_index=True, width="stretch")
+        pc2.dataframe(by_month[["Месяц платежа", "Всего заплатить, ₽"]].style.format({"Всего заплатить, ₽": fmt_rub}),
+                      hide_index=True, width="stretch")
+        pc2.markdown(f"**Всего за год: {rub(pdf['Сумма, ₽'].sum())}** — это налоговая нагрузка.")
+        if MONTHLY_REGIMES[m_regime] == "УСН Д":
+            st.caption("Аванс УСН в календаре уже уменьшен на взносы: платите ровно эту сумму. Чтобы уменьшить "
+                       "аванс на взносы за сотрудников, их нужно уплатить в том же квартале. Фиксированные взносы "
+                       "ИП и 1% уменьшают налог года, за который начислены, даже если уплачены позже: фиксированные — "
+                       "до 28 декабря (удобно частями поквартально), 1% — до 1 июля следующего года.")
     st.download_button("📥 Скачать помесячный расчёт в Excel (с формулами)", monthly_xlsx(mp, m_rows),
                        file_name=f"Расчёт по месяцам — {m_form} {m_regime}.xlsx",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")

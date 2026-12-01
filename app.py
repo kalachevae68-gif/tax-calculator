@@ -43,11 +43,17 @@ YEAR_PARAMS = {
 }
 CALC_YEAR = 2026
 
+# Порог освобождения УСН от НДС (п. 1 ст. 145 НК в ред. 425-ФЗ и Федерального закона от 04.07.2026 № 228-ФЗ):
+# год освобождения → порог дохода за прошлый год и за текущий год. На дефлятор не умножается.
+USN_VAT_FREE_BY_YEAR = {2026: 20_000_000, 2027: 20_000_000, 2028: 20_000_000, 2029: 20_000_000,
+                        2030: 15_000_000, 2031: 10_000_000}
+
 
 def set_year(year: int):
     global CALC_YEAR
     CALC_YEAR = year
     globals().update(YEAR_PARAMS[year])
+    globals()["USN_VAT_FREE"] = USN_VAT_FREE_BY_YEAR[year]
 
 
 # ПСН: лимит доходов по году (подп. 1 п. 6 ст. 346.45 НК в ред. 425-ФЗ), с 2028 года — 10 млн ₽.
@@ -291,6 +297,16 @@ def vat_loss_step(steps, p, vat_rate, comps):
                       comps["Потери без НДС"]))
 
 
+def vat_prev(p) -> float:
+    """Доход за прошлый год для освобождения от НДС; не указан — берётся выручка этого года."""
+    return p.get("vat_prev") or p["income"]
+
+
+def vat_free(p) -> bool:
+    """Освобождение от НДС на УСН на весь год: доход за прошлый год и выручка этого года не больше порога."""
+    return vat_prev(p) <= USN_VAT_FREE and p["income"] <= USN_VAT_FREE
+
+
 def calc_usn(p, form, obj, vat_mode, food=False):
     """obj: 'Д' или 'ДР'; vat_mode: None (освобождение), 'reduced' (5/7%), 'full' (22%);
     food — выручка общепита освобождена от НДС по подп. 38 п. 3 ст. 149 НК."""
@@ -306,8 +322,9 @@ def calc_usn(p, form, obj, vat_mode, food=False):
 
     if vat_mode is None:
         inc, exp, vat_rate = income, p["expenses"], 0.0
-        steps.append(("НДС", f"не платится: выручка не больше {rub(USN_VAT_FREE)} — освобождение", 0.0))
-        if income > USN_VAT_FREE:
+        steps.append(("НДС", f"не платится: доход за прошлый год {rub(vat_prev(p))} и выручка этого года "
+                             f"не больше {rub(USN_VAT_FREE)} — освобождение (п. 1 ст. 145 НК, 228-ФЗ)", 0.0))
+        if not vat_free(p):
             problems.append(f"доход выше {rub(USN_VAT_FREE)} — освобождение от НДС не действует")
         title_vat = ""
     elif vat_mode == "reduced":
@@ -733,7 +750,7 @@ def food_exempt(p) -> float:
 def calc_all(p):
     rows = []
     for form in ("ИП", "ООО"):
-        if p["income"] <= USN_VAT_FREE:
+        if vat_free(p):
             rows += [calc_usn(p, form, "Д", None), calc_usn(p, form, "ДР", None)]
         else:
             for mode in ("reduced", "full"):
@@ -758,8 +775,16 @@ def warnings(p, best):
     else:
         w.append(("info", "АУСН действует не во всех регионах, требует зарплату только безналом и банк-партнёр. "
                           "Взносы «на травматизм» на АУСН платятся фиксированной суммой и в расчёт не включены."))
-    if p["income"] > USN_VAT_FREE:
-        w.append(("warning", f"Доход выше {rub(USN_VAT_FREE)}: на УСН придётся платить НДС — "
+    if vat_prev(p) > USN_VAT_FREE:
+        w.append(("warning", f"Доход за {CALC_YEAR - 1} год {rub(vat_prev(p))} выше {rub(USN_VAT_FREE)}: "
+                             f"освобождения от НДС на УСН в {CALC_YEAR} году нет с 1 января (п. 1 ст. 145 НК)."))
+    elif p["income"] > USN_VAT_FREE:
+        w.append(("warning", f"Доход за {CALC_YEAR - 1} год не больше {rub(USN_VAT_FREE)}, поэтому с начала года "
+                             f"НДС на УСН нет. Выручка этого года выше {rub(USN_VAT_FREE)}: освобождение пропадёт "
+                             "с 1-го числа месяца после превышения. Годовой расчёт считает НДС на весь год — "
+                             "точнее по месяцам во вкладке «По месяцам»."))
+    if not vat_free(p):
+        w.append(("warning", f"На УСН придётся платить НДС — "
                              f"5% (до {rub(USN_VAT5_LIMIT)}) или 7% без вычетов, либо 22% с вычетами. "
                              "Выбор пониженной ставки фиксируется на 3 года."))
     if p["income"] > USN_LIMIT:
@@ -803,7 +828,7 @@ def warnings(p, best):
                           "и освобождённых "
                           "операциях нужен раздельный учёт входного НДС (п. 4 ст. 149, п. 4 ст. 170 НК); "
                           "на УСН со ставкой 5 или 7% раздельный учёт не ведётся."))
-        if p["income"] <= USN_VAT_FREE:
+        if vat_free(p):
             w.append(("info", f"Выручка не больше {rub(USN_VAT_FREE)}: на УСН НДС и так не платится по ст. 145 НК, "
                               "льгота общепита влияет только на вариант ОСНО."))
     return w
@@ -927,6 +952,7 @@ def build_xlsx(p, rows, best, years=None) -> bytes:
         ("Выручка за год (с НДС)", p["income"], money),
         ("Расходы за год", p["expenses"], money),
         ("Входящий НДС к вычету (уже входит в расходы)", p["input_vat"], money),
+        (f"Доход за {CALC_YEAR - 1} год — для освобождения от НДС на УСН", vat_prev(p), money),
         ("Количество сотрудников", p["staff"], "0"),
         ("Зарплата сотрудников за год (начислено)", p["payroll"], money),
         ("Прибыль до налогов (выручка − расходы − зарплата)", p["income"] - p["expenses"] - p["payroll"], money),
@@ -1530,7 +1556,7 @@ DEFAULTS = {
     "clients_vat": False, "vat_discount": 15, "rate_kind": "Обычная: 6% и 15%",
     "lg_d": None, "lg_dr": None, "lg_ooo": True, "msp": False,
     "psn_on": False, "psn_pvd": "1 000 000", "psn_share": 100, "psn_staff": 0, "prev_income": "12 000 000",
-    "growth": 0, "year": 2026,
+    "growth": 0, "year": 2026, "vat_prev": "0",
     "food_on": False, "food_share": 90, "food_new": False, "food_prev_total": "12 000 000",
     "food_prev_food": "11 000 000", "food_pay": "1 200 000", "food_staff": 2.0, "food_months": 12,
     "food_region": "0", "food_soft": False, "food_raise": False,
@@ -1618,6 +1644,12 @@ with st.sidebar:
     set_year(year)
     income = money_input("Выручка за год (с НДС), ₽", "income",
                          help="Всё, что платят клиенты за год, включая НДС, если он есть.")
+    vat_prev_in = money_input(f"Доход за {year - 1} год — для освобождения от НДС на УСН, ₽", "vat_prev",
+                              help=f"Освобождение от НДС на УСН в {year} году — если доход за {year - 1} год "
+                                   f"и выручка {year} года не больше {rub(YEAR_PARAMS[year]['USN_VAT_FREE'])} "
+                                   "(п. 1 ст. 145 НК; 228-ФЗ сохранил 20 млн ₽ на 2026–2029 годы). Доход прошлого года "
+                                   "на любой системе, в том числе на ОСНО, без НДС и без вычета расходов. "
+                                   "0 — взять выручку этого года.")
     expenses = money_input("Расходы за год, ₽", "expenses",
                            help="Без зарплаты и взносов — их укажите ниже.")
     input_vat = money_input("в т.ч. входящий НДС к вычету, ₽", "input_vat",
@@ -1781,6 +1813,7 @@ st.query_params.from_dict({k: encode(v) for k, v in ss["_saved"].items() if v !=
 input_vat = min(input_vat, expenses * VAT / (1 + VAT))
 p = dict(income=income, expenses=expenses, payroll=payroll, staff=int(staff), clients_vat=clients_vat,
          vat_discount=vat_discount, usn_rates=usn_rates, msp=msp, input_vat=input_vat, psn=psn, food=food,
+         vat_prev=vat_prev_in,
          saved=dict(ss["_saved"]))
 
 if income <= 0:
@@ -2035,7 +2068,7 @@ with tab_food:
                 html = pd.DataFrame(pairs).style.hide(axis="index").set_table_attributes('class="cmp-table"').to_html()
                 st.markdown('<div class="cmp-wrap">' + "".join(l.strip() for l in html.splitlines()) + "</div>",
                             unsafe_allow_html=True)
-        if income <= USN_VAT_FREE:
+        if vat_free(p):
             st.caption(f"Выручка не больше {rub(USN_VAT_FREE)}: на УСН НДС и так не платится, льгота общепита "
                        "влияет только на ОСНО.")
         st.caption("Как считается: освобождается выручка общепита (доля из поля слева), остальная облагается НДС. "
@@ -2056,7 +2089,7 @@ with tab_month:
         m_vat, m_share, m_start = 0, 0, 1
     else:
         m_vat = mc3.selectbox("НДС на УСН", [0, 5, 7], key="m_vat",
-                              index=1 if income > USN_VAT_FREE else 0,
+                              index=0 if vat_free(p) else 1,
                               format_func=lambda v: (f"без НДС: доход до {rub(USN_VAT_FREE)} (ст. 145), не общепит" if v == 0
                                                      else f"{v}%"),
                               help=f"«Без НДС» — общее освобождение УСН по ст. 145 НК: доход за прошлый год "
@@ -2190,7 +2223,8 @@ with tab_about:
   На УСН «Доходы» 1% считается с дохода, на УСН «Д−Р» и ОСНО — с дохода за вычетом расходов.
 - УСН «Доходы»: ИП без сотрудников уменьшает налог на свои взносы полностью, с сотрудниками и ООО — не более чем на 50%.
 - УСН «Д−Р»: минимальный налог 1% от дохода.
-- НДС на УСН: освобождение до {rub(USN_VAT_FREE)}, далее 5% до {rub(USN_VAT5_LIMIT)}, 7% до {rub(USN_LIMIT)} (без вычетов) или 22% с вычетами.
+- НДС на УСН: освобождение, если доход за прошлый год и выручка этого года не больше {rub(USN_VAT_FREE)}
+  (п. 1 ст. 145 НК; 228-ФЗ от 04.07.2026: 20 млн ₽ в 2026–2029 годах, 15 млн ₽ в 2030, 10 млн ₽ с 2031); далее 5% до {rub(USN_VAT5_LIMIT)}, 7% до {rub(USN_LIMIT)} (без вычетов) или 22% с вычетами.
 - НДФЛ ИП на ОСНО: 13% / 15% / 18% / 20% / 22% с порогами 2,4 / 5 / 20 / 50 млн ₽.
 - ООО: налог на прибыль 25%, вся чистая прибыль выплачивается дивидендами, НДФЛ 13% до 2,4 млн ₽ и 15% сверх.
 - Взносы за сотрудников: 30% до {rub(INS_BASE)} на человека и 15,1% сверх, плюс 0,2% «на травматизм».
